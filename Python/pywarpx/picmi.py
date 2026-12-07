@@ -204,6 +204,16 @@ class Species(picmistandard.PICMI_Species):
         a single number is given the same du value will be used in all three
         directions.
 
+    warpx_resampling_algorithm_exact: bool, default=False
+        Merge each cluster into two particles that keep its charge on the grid
+        nodes, its momentum and its kinetic energy (3D, particle shape 1).
+        Only with the `velocity_coincidence_thinning` algorithm.
+
+    warpx_resampling_max_weight_fraction: float
+        No macroparticle of a resampled cell may weigh more than this fraction
+        of the cell's weight of the species; heavier ones are split first.
+        Only with the `velocity_coincidence_thinning` algorithm.
+
     warpx_add_int_attributes: dict
         Dictionary of extra integer particle attributes initialized from an
         expression that is a function of the variables (x, y, z, ux, uy, uz, t).
@@ -334,6 +344,12 @@ class Species(picmistandard.PICMI_Species):
             and np.size(self.resampling_algorithm_delta_u) == 1
         ):
             self.resampling_algorithm_delta_u = [self.resampling_algorithm_delta_u] * 3
+        self.resampling_algorithm_exact = kw.pop(
+            "warpx_resampling_algorithm_exact", None
+        )
+        self.resampling_max_weight_fraction = kw.pop(
+            "warpx_resampling_max_weight_fraction", None
+        )
 
         # extra particle attributes
         self.extra_int_attributes = kw.pop("warpx_add_int_attributes", None)
@@ -395,6 +411,8 @@ class Species(picmistandard.PICMI_Species):
             resampling_algorithm_n_theta=self.resampling_algorithm_n_theta,
             resampling_algorithm_n_phi=self.resampling_algorithm_n_phi,
             resampling_algorithm_delta_u=self.resampling_algorithm_delta_u,
+            resampling_algorithm_exact=self.resampling_algorithm_exact,
+            resampling_max_weight_fraction=self.resampling_max_weight_fraction,
             do_temperature_deposition=self.do_temperature_deposition,
         )
 

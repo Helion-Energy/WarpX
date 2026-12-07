@@ -2135,6 +2135,23 @@ Particle initialization
             The number of cell divisions to use in the :math:`\phi` direction
             when clustering the particle velocities.
 
+      and two options:
+
+        * ``<species_name>.resampling_algorithm_exact`` (``0`` or ``1``) optional (default ``0``)
+            If ``1``, each cluster becomes two particles of unequal weight, placed so that
+            the cluster's charges on the 8 nodes of its cell are unchanged; its momentum
+            and kinetic energy are kept too. With a charge-conserving current deposition,
+            merging then leaves Gauss's law exact and needs no current. A cluster without
+            such a pair merges by triples (3 to 2), or waits for the next resampling.
+            3D only, with ``algo.particle_shape = 1``; it does not take
+            ``resampling_algorithm_target_weight``.
+
+        * ``<species_name>.resampling_max_weight_fraction`` (``float``) optional (default ``0``, no cap)
+            In each resampled cell, no macroparticle may weigh more than this fraction of
+            the cell's weight of the species. Heavier macroparticles are first split into
+            equal copies at the same position and momentum (the copies join the merging at
+            the next resampling), and merges respect the cap. Must be in (0, 1).
+
 .. pp:param:: <species_name>.resampling_min_ppc
     :type: ``int``
     :default: ``1``

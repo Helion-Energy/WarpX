@@ -9,6 +9,80 @@
 
 #include "VelocityCoincidenceThinning.H"
 
+#include "Particles/ParticleCreation/SmartUtils.H"
+#include "WarpX.H"
+
+#include <AMReX_ParticleTransformation.H>
+#include <AMReX_Scan.H>
+
+#include <limits>
+
+namespace
+{
+    /**
+     * \brief The weight cap: in each cell with at least min_ppc particles, no
+     * particle may weigh more than cap = fraction x the cell's weight of the
+     * species. Each heavier particle becomes ceil(w / cap) copies of equal
+     * weight at its position, with its momentum (no charge moves); the copies
+     * are appended to the tile, so they join the merging at the next
+     * resampling.
+     *
+     * @return the cap of each cell (unused in cells with fewer than min_ppc)
+     */
+    template <typename PTile, typename Bins>
+    amrex::Gpu::DeviceVector<amrex::ParticleReal>
+    splitHeavyParticles (PTile& ptile, Bins const& bins, int n_parts, int min_ppc,
+                         amrex::ParticleReal fraction)
+    {
+        const auto n_cells = static_cast<int>(bins.numBins());
+        auto const* const indices = bins.permutationPtr();
+        auto const* const cell_offsets = bins.offsetsPtr();
+        auto * const AMREX_RESTRICT w = ptile.GetStructOfArrays().GetRealData(PIdx::w).data();
+
+        amrex::Gpu::DeviceVector<amrex::ParticleReal> cell_cap(n_cells);
+        amrex::Gpu::DeviceVector<int> n_copies(n_parts, 0);
+        auto * const cap = cell_cap.data();
+        auto * const copies = n_copies.data();
+        amrex::ParallelFor(n_cells, [=] AMREX_GPU_DEVICE (int i_cell) noexcept
+        {
+            const auto cell_start = static_cast<int>(cell_offsets[i_cell]);
+            const auto cell_stop = static_cast<int>(cell_offsets[i_cell+1]);
+            cap[i_cell] = std::numeric_limits<amrex::ParticleReal>::max();
+            if (cell_stop - cell_start < min_ppc) { return; }
+            double total_weight = 0;
+            for (int i = cell_start; i < cell_stop; ++i) { total_weight += w[indices[i]]; }
+            const double c = fraction * total_weight;
+            cap[i_cell] = static_cast<amrex::ParticleReal>(c);
+            for (int i = cell_start; i < cell_stop; ++i) {
+                const auto p = indices[i];
+                if (w[p] > c) {
+                    const auto k = static_cast<int>(std::ceil(w[p] / c));
+                    w[p] = static_cast<amrex::ParticleReal>(w[p] / k);
+                    copies[p] = k - 1;
+                }
+            }
+        });
+
+        amrex::Gpu::DeviceVector<int> offsets(n_parts);
+        const int n_added = amrex::Scan::ExclusiveSum(n_parts, copies, offsets.data(),
+                                                      amrex::Scan::retSum);
+        if (n_added > 0) {
+            ptile.resize(n_parts + n_added);
+            auto const ptd = ptile.getParticleTileData();
+            auto const* const offset = offsets.data();
+            amrex::ParallelFor(n_parts, [=] AMREX_GPU_DEVICE (int p) noexcept
+            {
+                for (int j = 0; j < copies[p]; ++j) {
+                    amrex::copyParticle(ptd, ptd, p, n_parts + offset[p] + j);
+                }
+            });
+            setNewParticleIDs(ptile, n_parts, n_added);
+        }
+        amrex::Gpu::synchronize();
+        return cell_cap;
+    }
+}
+
 
 VelocityCoincidenceThinning::VelocityCoincidenceThinning (const std::string& species_name)
 {
@@ -25,9 +99,10 @@ VelocityCoincidenceThinning::VelocityCoincidenceThinning (const std::string& spe
     );
 
     amrex::ParticleReal target_weight = 0;
-    if (utils::parser::queryWithParser(
+    const bool has_target_weight = utils::parser::queryWithParser(
         pp_species_name, "resampling_algorithm_target_weight", target_weight
-    )) {
+    );
+    if (has_target_weight) {
         // factor of 2 since each cluster is reduced to 2 particles
         m_cluster_weight = target_weight * 2.0_prt;
     }
@@ -59,6 +134,32 @@ VelocityCoincidenceThinning::VelocityCoincidenceThinning (const std::string& spe
     else {
         WARPX_ABORT_WITH_MESSAGE("Unkown velocity grid type.");
     }
+
+    utils::parser::queryWithParser(
+        pp_species_name, "resampling_max_weight_fraction", m_max_weight_fraction
+    );
+    WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
+        m_max_weight_fraction == 0
+        || (m_max_weight_fraction > 0 && m_max_weight_fraction < 1),
+        "resampling_max_weight_fraction must be in (0, 1)"
+    );
+
+    pp_species_name.query("resampling_algorithm_exact", m_exact);
+    if (m_exact) {
+#if !defined(WARPX_DIM_3D)
+        WARPX_ABORT_WITH_MESSAGE("resampling_algorithm_exact is implemented in 3D only");
+#endif
+        WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
+            WarpX::nox == 1,
+            "resampling_algorithm_exact keeps the node charges of the linear particle "
+            "shape: it needs algo.particle_shape = 1"
+        );
+        WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
+            !has_target_weight,
+            "resampling_algorithm_exact makes pairs of unequal weight: it does not take "
+            "resampling_algorithm_target_weight"
+        );
+    }
 }
 
 void VelocityCoincidenceThinning::operator() (
@@ -69,6 +170,27 @@ void VelocityCoincidenceThinning::operator() (
 
     auto& ptile = pc->ParticlesAt(lev, pti);
     const auto n_parts_in_tile = pti.numParticles();
+
+    // Using this function means that we must loop over the cells in the ParallelFor.
+    auto bins = ParticleUtils::findParticlesInEachCell(geom_lev, pti, ptile);
+
+    const auto n_cells = static_cast<int>(bins.numBins());
+    auto *const indices = bins.permutationPtr();
+    auto *const cell_offsets = bins.offsetsPtr();
+
+    const auto min_ppc = m_min_ppc;
+
+    // The weight cap splits heavy particles first; this can reallocate the
+    // tile, so the particle data are taken after it.
+    amrex::Gpu::DeviceVector<amrex::ParticleReal> cell_cap;
+    if (m_max_weight_fraction > 0) {
+        cell_cap = splitHeavyParticles(
+            ptile, bins, n_parts_in_tile, min_ppc, m_max_weight_fraction
+        );
+    }
+    amrex::ParticleReal const * const cap_data =
+        m_max_weight_fraction > 0 ? cell_cap.data() : nullptr;
+
     auto& soa = ptile.GetStructOfArrays();
 #if defined(WARPX_DIM_XZ) || defined(WARPX_DIM_3D)
     auto * const AMREX_RESTRICT x = soa.GetRealData(PIdx::x).data();
@@ -87,14 +209,6 @@ void VelocityCoincidenceThinning::operator() (
     auto * const AMREX_RESTRICT w = soa.GetRealData(PIdx::w).data();
     auto * const AMREX_RESTRICT idcpu = soa.GetIdCPUData().data();
 
-    // Using this function means that we must loop over the cells in the ParallelFor.
-    auto bins = ParticleUtils::findParticlesInEachCell(geom_lev, pti, ptile);
-
-    const auto n_cells = static_cast<int>(bins.numBins());
-    auto *const indices = bins.permutationPtr();
-    auto *const cell_offsets = bins.offsetsPtr();
-
-    const auto min_ppc = m_min_ppc;
     const auto cluster_weight = m_cluster_weight;
     const auto mass = pc->getMass();
 
@@ -158,6 +272,20 @@ void VelocityCoincidenceThinning::operator() (
     }
     auto heapSort = HeapSort();
 
+#if defined(WARPX_DIM_3D)
+    const bool exact = m_exact;
+    ExactMerge exact_merge{};
+    if (exact) {
+        const amrex::Box cbx = pti.tilebox(amrex::IntVect::TheZeroVector());
+        exact_merge = ExactMerge{x, y, z, ux, uy, uz, w, idcpu,
+                                 geom_lev.ProbLoArray(), geom_lev.CellSizeArray(),
+                                 geom_lev.InvCellSizeArray(),
+                                 {cbx.smallEnd(0), cbx.smallEnd(1), cbx.smallEnd(2)},
+                                 {cbx.length(0), cbx.length(1), cbx.length(2)},
+                                 static_cast<double>(mass), static_cast<double>(c2)};
+    }
+#endif
+
     // Loop over cells
     amrex::ParallelForRNG( n_cells,
         [=] AMREX_GPU_DEVICE (int i_cell, amrex::RandomEngine const& engine) noexcept
@@ -183,6 +311,37 @@ void VelocityCoincidenceThinning::operator() (
 
             // sort indices based on comparing values in momentum_bin_number
             heapSort(sorted_indices_data, momentum_bin_number_data, cell_start, cell_numparts);
+
+#if defined(WARPX_DIM_3D)
+            // exact merging: each momentum bin of 3 or more particles as a whole
+            if (exact) {
+                const auto p0 = indices[cell_start];
+                const int ui[3] = {exact_merge.cellIndex(x[p0], 0), exact_merge.cellIndex(y[p0], 1),
+                                   exact_merge.cellIndex(z[p0], 2)};
+                const double cap = cap_data ? static_cast<double>(cap_data[i_cell])
+                                            : std::numeric_limits<double>::max();
+                int first = cell_start;
+                for (int i = cell_start; i < cell_stop; ++i) {
+                    if (i + 1 < cell_stop && momentum_bin_number_data[sorted_indices_data[i + 1]]
+                                             == momentum_bin_number_data[sorted_indices_data[i]]) {
+                        continue;
+                    }
+                    const int n_in_bin = i + 1 - first;
+                    if (n_in_bin >= 3) {
+                        const auto member = [=] (int k) {
+                            return static_cast<int>(indices[sorted_indices_data[first + k]]);
+                        };
+                        exact_merge(member, n_in_bin, ui, cap, engine);
+                    }
+                    first = i + 1;
+                }
+                return;
+            }
+#endif
+
+            // with the weight cap, clusters are cut at twice the cap
+            const amrex::ParticleReal max_cluster_weight = cap_data
+                ? amrex::min(cluster_weight, 2._prt * cap_data[i_cell]) : cluster_weight;
 
             // initialize variables used to hold cluster totals
             int particles_in_bin = 0;
@@ -228,7 +387,7 @@ void VelocityCoincidenceThinning::operator() (
                 if (
                     (i == cell_stop - 1)
                     || (momentum_bin_number_data[sorted_indices_data[i]] != momentum_bin_number_data[sorted_indices_data[i + 1]])
-                    || (total_weight + w[indices[sorted_indices_data[i+1]]] > cluster_weight)
+                    || (total_weight + w[indices[sorted_indices_data[i+1]]] > max_cluster_weight)
                 ) {
                     // check if the bin has more than 2 particles in it
                     if ( particles_in_bin > 2 && total_weight > std::numeric_limits<amrex::ParticleReal>::min() ){

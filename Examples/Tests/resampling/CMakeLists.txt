@@ -32,6 +32,19 @@ add_warpx_test(
 )
 
 add_warpx_test(
+    test_3d_resample_velocity_coincidence_thinning_exact_picmi  # name
+    3  # dims
+    1  # nprocs
+    inputs_test_3d_resample_velocity_coincidence_thinning_exact_picmi.py  # inputs
+    OFF  # analysis
+    # No checksum: the script asserts the invariants of one resampling (weight,
+    # momentum, energy and, for the exact merge, the node charges per cell; the
+    # weight cap; an untouched cell below min_ppc; unique ids).
+    OFF  # checksum
+    OFF  # dependency
+)
+
+add_warpx_test(
     test_3d_resampling_reflecting_picmi  # name
     3  # dims
     1  # nprocs
